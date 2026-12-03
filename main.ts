@@ -227,8 +227,8 @@ function search(puzzle, grid, budget) {
       let unk = 0;
       for (let c = 0; c < w; c++) { lineCells[c] = g[r * w + c]; if (lineCells[c] === UNKNOWN) unk++; }
       if (!unk) continue;
-      const pl = generatePlacements(lineCells.subarray(0, w), puzzle.rowAuto[r], 9);
-      if (pl.length >= 2 && pl.length <= 8 && (!bestLine || pl.length < bestLine.placements.length)) {
+      const pl = generatePlacements(lineCells.subarray(0, w), puzzle.rowAuto[r], 21);
+      if (pl.length >= 2 && pl.length <= 20 && (!bestLine || pl.length < bestLine.placements.length)) {
         bestLine = { isRow: true, index: r, placements: pl };
       }
     }
@@ -236,8 +236,8 @@ function search(puzzle, grid, budget) {
       let unk = 0;
       for (let r = 0; r < h; r++) { lineCells[r] = g[r * w + c]; if (lineCells[r] === UNKNOWN) unk++; }
       if (!unk) continue;
-      const pl = generatePlacements(lineCells.subarray(0, h), puzzle.colAuto[c], 9);
-      if (pl.length >= 2 && pl.length <= 8 && (!bestLine || pl.length < bestLine.placements.length)) {
+      const pl = generatePlacements(lineCells.subarray(0, h), puzzle.colAuto[c], 21);
+      if (pl.length >= 2 && pl.length <= 20 && (!bestLine || pl.length < bestLine.placements.length)) {
         bestLine = { isRow: false, index: c, placements: pl };
       }
     }
@@ -278,6 +278,90 @@ function parsePuzzle(text) {
   return new Puzzle(width, height, clues.slice(0, height), clues.slice(height, height + width));
 }
 
+// Completable table for an automaton: comp[s * (maxRem + 1) + k] is 1 when a
+// string of exactly k further cells can take state s to an accepting state.
+function buildCompletable(auto, maxRem) {
+  const S = auto.count, stride = maxRem + 1;
+  const comp = new Uint8Array(S * stride);
+  for (let s = 0; s < S; s++) comp[s * stride] = auto.accept[s] ? 1 : 0;
+  for (let k = 1; k <= maxRem; k++) {
+    for (let s = 0; s < S; s++) {
+      const t0 = auto.trans[s][0], t1 = auto.trans[s][1];
+      if ((t0 >= 0 && comp[t0 * stride + k - 1]) || (t1 >= 0 && comp[t1 * stride + k - 1])) {
+        comp[s * stride + k] = 1;
+      }
+    }
+  }
+  return comp;
+}
+
+// Revision 5: row-major automaton search. Walk the cells top-left to
+// bottom-right carrying the current row's automaton state and every column's
+// automaton state. A value is only ever placed when both automata can still
+// complete in the cells that remain, so contradictions surface immediately
+// instead of after a whole line is guessed. Iterative, counted, deterministic.
+function solveRowMajor(puzzle, nodeLimit) {
+  const { w, h } = puzzle;
+  const N = w * h;
+  const rowComp = puzzle.rowAuto.map((a) => buildCompletable(a, w));
+  const colComp = puzzle.colAuto.map((a) => buildCompletable(a, h));
+  const rowStride = w + 1, colStride = h + 1;
+  const grid = new Int8Array(N);
+  const colState = new Int32Array(w);
+  for (let c = 0; c < w; c++) colState[c] = puzzle.colAuto[c].start;
+  let rowState = puzzle.rowAuto[0].start;
+  const init = new Uint8Array(N);
+  const mask = new Uint8Array(N); // bit 1 = filled untried, bit 2 = empty untried
+  const snapRow = new Int32Array(N);
+  const snapCol = new Int32Array(N);
+  let nodes = 0;
+  let idx = 0;
+  while (true) {
+    if (idx === N) return grid;
+    if (idx < 0) return null;
+    const r = (idx / w) | 0, c = idx % w;
+    if (!init[idx]) {
+      init[idx] = 1;
+      snapRow[idx] = rowState;
+      snapCol[idx] = colState[c];
+      let m = 0;
+      const ra = puzzle.rowAuto[r], ca = puzzle.colAuto[c];
+      const rt1 = ra.trans[rowState][1];
+      if (rt1 >= 0 && rowComp[r][rt1 * rowStride + (w - c - 1)]) {
+        const ct1 = ca.trans[colState[c]][1];
+        if (ct1 >= 0 && colComp[c][ct1 * colStride + (h - r - 1)]) m |= 1;
+      }
+      const rt0 = ra.trans[rowState][0];
+      if (rt0 >= 0 && rowComp[r][rt0 * rowStride + (w - c - 1)]) {
+        const ct0 = ca.trans[colState[c]][0];
+        if (ct0 >= 0 && colComp[c][ct0 * colStride + (h - r - 1)]) m |= 2;
+      }
+      mask[idx] = m;
+    }
+    if (mask[idx] === 0) {
+      init[idx] = 0;
+      idx--;
+      if (idx >= 0) {
+        const rr = (idx / w) | 0, cc = idx % w;
+        rowState = snapRow[idx];
+        colState[cc] = snapCol[idx];
+        void rr;
+      }
+      continue;
+    }
+    if (++nodes > nodeLimit) return null;
+    const ra = puzzle.rowAuto[r], ca = puzzle.colAuto[c];
+    let v, vi;
+    if (mask[idx] & 1) { mask[idx] &= ~1; v = FILLED; vi = 1; }
+    else { mask[idx] &= ~2; v = EMPTY; vi = 0; }
+    grid[idx] = v;
+    rowState = ra.trans[snapRow[idx]][vi];
+    colState[c] = ca.trans[snapCol[idx]][vi];
+    idx++;
+    if (idx < N && idx % w === 0) rowState = puzzle.rowAuto[(idx / w) | 0].start;
+  }
+}
+
 function solvePuzzle(puzzle) {
   const area = puzzle.w * puzzle.h;
   // Counted node budget scaled by area, tightened in revision 2: each node
@@ -285,6 +369,11 @@ function solvePuzzle(puzzle) {
   // tens of thousands. The shared WORK line budget bounds the whole set.
   const limit = area <= 600 ? 1500 : area <= 2500 ? 600 : 300;
   const budget = { nodes: 0, limit };
+  // Row-major automaton search first (revision 5): counted assignments, and
+  // far stronger on the large puzzles than line guessing. The line search
+  // below remains as the fallback when its budget is exhausted.
+  const rm = solveRowMajor(puzzle, area <= 2500 ? 4000000 : 600000);
+  if (rm) return rm;
   const empty = new Int8Array(area);
   const solved = search(puzzle, empty, budget);
   if (solved) return solved;
